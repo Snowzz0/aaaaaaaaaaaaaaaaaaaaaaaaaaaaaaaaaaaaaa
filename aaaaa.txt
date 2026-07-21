@@ -1,0 +1,2105 @@
+// ==UserScript==
+// @name         Chess.com Engine v8 - Tática e Sacrifícios
+// @namespace    http://tampermonkey.net/
+// @version      8.0
+// @description  Engine com busca tática, SEE e sacrifícios
+// @author       Você
+// @match        https://www.chess.com/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // ============================================================
+    // VERIFICAÇÃO DE INSTÂNCIA ÚNICA
+    // ============================================================
+    if (window.__chessEngineLoaded) {
+        console.log('♚ Engine já está carregada. Ignorando segunda instância.');
+        return;
+    }
+    window.__chessEngineLoaded = true;
+
+    // ============================================================
+    // REMOVER OVERLAY ANTERIOR
+    // ============================================================
+    const oldOverlay = document.getElementById('chess-engine-v8');
+    if (oldOverlay) oldOverlay.remove();
+    const oldHighlight = document.getElementById('chess-highlight-v8');
+    if (oldHighlight) oldHighlight.remove();
+
+    // ============================================================
+    // CONSTANTES
+    // ============================================================
+    const PIECES = { EMPTY: 0, PAWN: 1, KNIGHT: 2, BISHOP: 3, ROOK: 4, QUEEN: 5, KING: 6 };
+    const COLORS = { WHITE: 1, BLACK: -1 };
+    const VALUE = { 1: 100, 2: 320, 3: 330, 4: 500, 5: 900, 6: 0 };
+    const NAMES = { 1: 'Peão', 2: 'Cavalo', 3: 'Bispo', 4: 'Torre', 5: 'Rainha', 6: 'Rei' };
+    const FILES = 'abcdefgh';
+    const MAX_DEPTH = 4;
+    const MAX_QUIESCENCE_DEPTH = 6;
+    const MAX_MOVES = 25;
+
+    // ============================================================
+    // TABELAS POSICIONAIS
+    // ============================================================
+    const TABLES = {
+        PAWN: [
+            [0,0,0,0,0,0,0,0],
+            [50,50,50,50,50,50,50,50],
+            [10,10,20,30,30,20,10,10],
+            [5,5,10,25,25,10,5,5],
+            [0,0,0,20,20,0,0,0],
+            [5,-5,-10,0,0,-10,-5,5],
+            [5,10,10,-20,-20,10,10,5],
+            [0,0,0,0,0,0,0,0]
+        ],
+        KNIGHT: [
+            [-50,-40,-30,-30,-30,-30,-40,-50],
+            [-40,-20,0,0,0,0,-20,-40],
+            [-30,0,10,15,15,10,0,-30],
+            [-30,5,15,20,20,15,5,-30],
+            [-30,0,15,20,20,15,0,-30],
+            [-30,5,10,15,15,10,5,-30],
+            [-40,-20,0,5,5,0,-20,-40],
+            [-50,-40,-30,-30,-30,-30,-40,-50]
+        ],
+        BISHOP: [
+            [-20,-10,-10,-10,-10,-10,-10,-20],
+            [-10,0,0,0,0,0,0,-10],
+            [-10,0,5,10,10,5,0,-10],
+            [-10,5,5,10,10,5,5,-10],
+            [-10,0,10,10,10,10,0,-10],
+            [-10,10,10,10,10,10,10,-10],
+            [-10,5,0,0,0,0,5,-10],
+            [-20,-10,-10,-10,-10,-10,-10,-20]
+        ],
+        ROOK: [
+            [0,0,0,0,0,0,0,0],
+            [5,10,10,10,10,10,10,5],
+            [-5,0,0,0,0,0,0,-5],
+            [-5,0,0,0,0,0,0,-5],
+            [-5,0,0,0,0,0,0,-5],
+            [-5,0,0,0,0,0,0,-5],
+            [-5,0,0,0,0,0,0,-5],
+            [0,0,0,5,5,0,0,0]
+        ],
+        QUEEN: [
+            [-20,-10,-10,-5,-5,-10,-10,-20],
+            [-10,0,0,0,0,0,0,-10],
+            [-10,0,5,5,5,5,0,-10],
+            [-5,0,5,5,5,5,0,-5],
+            [0,0,5,5,5,5,0,-5],
+            [-10,5,5,5,5,5,0,-10],
+            [-10,0,5,0,0,0,0,-10],
+            [-20,-10,-10,-5,-5,-10,-10,-20]
+        ],
+        KING: [
+            [-30,-40,-40,-50,-50,-40,-40,-30],
+            [-30,-40,-40,-50,-50,-40,-40,-30],
+            [-30,-40,-40,-50,-50,-40,-40,-30],
+            [-30,-40,-40,-50,-50,-40,-40,-30],
+            [-20,-30,-30,-40,-40,-30,-30,-20],
+            [-10,-20,-20,-20,-20,-20,-20,-10],
+            [20,20,0,0,0,0,20,20],
+            [20,30,10,0,0,10,30,20]
+        ]
+    };
+
+    // ============================================================
+    // MOVE CLASS
+    // ============================================================
+    class Move {
+        constructor(fromRow, fromCol, toRow, toCol, piece, promotion) {
+            this.fromRow = fromRow;
+            this.fromCol = fromCol;
+            this.toRow = toRow;
+            this.toCol = toCol;
+            this.piece = piece;
+            this.promotion = promotion || null;
+            this.isEnPassant = false;
+            this.isCastling = false;
+            this.isDoublePawnPush = false;
+            this._score = 0;
+            this._seeScore = 0;
+            this._isCapture = false;
+            this._isPromotion = false;
+            this._isCheck = false;
+            this._isTactical = false;
+            this._orderScore = 0;
+            this._extendSearch = false;
+        }
+
+        toString() {
+            return FILES[this.fromCol] + (8 - this.fromRow) +
+                FILES[this.toCol] + (8 - this.toRow);
+        }
+
+        static fromCoords(fromRow, fromCol, toRow, toCol, piece, promotion) {
+            const move = new Move(fromRow, fromCol, toRow, toCol, piece);
+            move.promotion = promotion || null;
+            if (promotion) move._isPromotion = true;
+            return move;
+        }
+
+        equals(other) {
+            return this.fromRow === other.fromRow &&
+                this.fromCol === other.fromCol &&
+                this.toRow === other.toRow &&
+                this.toCol === other.toCol;
+        }
+
+        clone() {
+            const m = new Move(this.fromRow, this.fromCol, this.toRow, this.toCol, this.piece, this.promotion);
+            m.isEnPassant = this.isEnPassant;
+            m.isCastling = this.isCastling;
+            m.isDoublePawnPush = this.isDoublePawnPush;
+            m._score = this._score;
+            m._seeScore = this._seeScore;
+            m._isCapture = this._isCapture;
+            m._isPromotion = this._isPromotion;
+            m._isCheck = this._isCheck;
+            m._isTactical = this._isTactical;
+            m._orderScore = this._orderScore;
+            m._extendSearch = this._extendSearch;
+            return m;
+        }
+    }
+
+    // ============================================================
+    // BOARD CLASS
+    // ============================================================
+    class Board {
+        constructor() {
+            this.board = [];
+            this.turn = COLORS.WHITE;
+            this.castling = { K: true, Q: true, k: true, q: true };
+            this.enPassant = null;
+            this.kingPositions = { white: { row: 7, col: 4 }, black: { row: 0, col: 4 } };
+            this.moveHistory = [];
+            this.halfMoveClock = 0;
+            this.fullMoveNumber = 1;
+            this.positionHistory = [];
+            this.evaluationCache = new Map();
+            this.initBoard();
+        }
+
+        initBoard() {
+            const b = [];
+            for (let r = 0; r < 8; r++) {
+                b[r] = [];
+                for (let c = 0; c < 8; c++) {
+                    b[r][c] = { piece: PIECES.EMPTY, color: 0 };
+                }
+            }
+            for (let c = 0; c < 8; c++) {
+                b[1][c] = { piece: PIECES.PAWN, color: COLORS.BLACK };
+                b[6][c] = { piece: PIECES.PAWN, color: COLORS.WHITE };
+            }
+            const back = [PIECES.ROOK, PIECES.KNIGHT, PIECES.BISHOP, PIECES.QUEEN,
+                PIECES.KING, PIECES.BISHOP, PIECES.KNIGHT, PIECES.ROOK];
+            for (let c = 0; c < 8; c++) {
+                b[0][c] = { piece: back[c], color: COLORS.BLACK };
+                b[7][c] = { piece: back[c], color: COLORS.WHITE };
+            }
+            this.board = b;
+            this.turn = COLORS.WHITE;
+            this.castling = { K: true, Q: true, k: true, q: true };
+            this.enPassant = null;
+            this.kingPositions = { white: { row: 7, col: 4 }, black: { row: 0, col: 4 } };
+            this.moveHistory = [];
+            this.halfMoveClock = 0;
+            this.fullMoveNumber = 1;
+            this.positionHistory = [];
+            this.evaluationCache = new Map();
+        }
+
+        getPiece(r, c) {
+            if (r < 0 || r > 7 || c < 0 || c > 7) return null;
+            return this.board[r][c];
+        }
+
+        setPiece(r, c, piece, color) {
+            if (r < 0 || r > 7 || c < 0 || c > 7) return;
+            this.board[r][c] = { piece, color };
+        }
+
+        isEmpty(r, c) {
+            const p = this.getPiece(r, c);
+            return p === null || p.piece === PIECES.EMPTY;
+        }
+
+        isEnemy(r, c, color) {
+            const p = this.getPiece(r, c);
+            return p !== null && p.piece !== PIECES.EMPTY && p.color !== color;
+        }
+
+        isFriend(r, c, color) {
+            const p = this.getPiece(r, c);
+            return p !== null && p.piece !== PIECES.EMPTY && p.color === color;
+        }
+
+        clone() {
+            const b = new Board();
+            b.board = this.board.map(row => row.map(cell => ({ ...cell })));
+            b.turn = this.turn;
+            b.castling = { ...this.castling };
+            b.enPassant = this.enPassant ? { ...this.enPassant } : null;
+            b.kingPositions = {
+                white: { ...this.kingPositions.white },
+                black: { ...this.kingPositions.black }
+            };
+            b.moveHistory = [...this.moveHistory];
+            b.halfMoveClock = this.halfMoveClock;
+            b.fullMoveNumber = this.fullMoveNumber;
+            b.positionHistory = [...this.positionHistory];
+            b.evaluationCache = new Map();
+            return b;
+        }
+
+        // ======== MOVIMENTOS ========
+        getPawnMoves(r, c) {
+            const moves = [];
+            const piece = this.getPiece(r, c);
+            const color = piece.color;
+            const dir = color === COLORS.WHITE ? -1 : 1;
+            const startRow = color === COLORS.WHITE ? 6 : 1;
+            const promoRow = color === COLORS.WHITE ? 0 : 7;
+
+            const nr = r + dir;
+            if (nr >= 0 && nr < 8 && this.isEmpty(nr, c)) {
+                if (nr === promoRow) {
+                    moves.push(Move.fromCoords(r, c, nr, c, piece, PIECES.QUEEN));
+                    moves.push(Move.fromCoords(r, c, nr, c, piece, PIECES.ROOK));
+                    moves.push(Move.fromCoords(r, c, nr, c, piece, PIECES.BISHOP));
+                    moves.push(Move.fromCoords(r, c, nr, c, piece, PIECES.KNIGHT));
+                } else {
+                    const m = Move.fromCoords(r, c, nr, c, piece);
+                    moves.push(m);
+                    if (r === startRow) {
+                        const nr2 = r + 2 * dir;
+                        if (this.isEmpty(nr2, c)) {
+                            const m2 = Move.fromCoords(r, c, nr2, c, piece);
+                            m2.isDoublePawnPush = true;
+                            moves.push(m2);
+                        }
+                    }
+                }
+            }
+
+            for (let dc = -1; dc <= 1; dc += 2) {
+                const nc = c + dc;
+                if (nc >= 0 && nc < 8) {
+                    const nr2 = r + dir;
+                    if (nr2 >= 0 && nr2 < 8) {
+                        if (this.isEnemy(nr2, nc, color)) {
+                            if (nr2 === promoRow) {
+                                moves.push(Move.fromCoords(r, c, nr2, nc, piece, PIECES.QUEEN));
+                                moves.push(Move.fromCoords(r, c, nr2, nc, piece, PIECES.ROOK));
+                                moves.push(Move.fromCoords(r, c, nr2, nc, piece, PIECES.BISHOP));
+                                moves.push(Move.fromCoords(r, c, nr2, nc, piece, PIECES.KNIGHT));
+                            } else {
+                                const m = Move.fromCoords(r, c, nr2, nc, piece);
+                                m._isCapture = true;
+                                moves.push(m);
+                            }
+                        }
+                        if (this.enPassant &&
+                            this.enPassant.row === nr2 &&
+                            this.enPassant.col === nc) {
+                            const m = Move.fromCoords(r, c, nr2, nc, piece);
+                            m.isEnPassant = true;
+                            m._isCapture = true;
+                            moves.push(m);
+                        }
+                    }
+                }
+            }
+            return moves;
+        }
+
+        getKnightMoves(r, c) {
+            const moves = [];
+            const piece = this.getPiece(r, c);
+            const color = piece.color;
+            const offsets = [
+                [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+                [1, -2], [1, 2], [2, -1], [2, 1]
+            ];
+            for (let off of offsets) {
+                const nr = r + off[0];
+                const nc = c + off[1];
+                if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                    if (this.isEmpty(nr, nc)) {
+                        moves.push(Move.fromCoords(r, c, nr, nc, piece));
+                    } else if (this.isEnemy(nr, nc, color)) {
+                        const m = Move.fromCoords(r, c, nr, nc, piece);
+                        m._isCapture = true;
+                        moves.push(m);
+                    }
+                }
+            }
+            return moves;
+        }
+
+        getBishopMoves(r, c) {
+            const moves = [];
+            const piece = this.getPiece(r, c);
+            const color = piece.color;
+            const dirs = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
+            for (let dir of dirs) {
+                for (let step = 1; step < 8; step++) {
+                    const nr = r + dir[0] * step;
+                    const nc = c + dir[1] * step;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                    if (this.isEmpty(nr, nc)) {
+                        moves.push(Move.fromCoords(r, c, nr, nc, piece));
+                    } else if (this.isEnemy(nr, nc, color)) {
+                        const m = Move.fromCoords(r, c, nr, nc, piece);
+                        m._isCapture = true;
+                        moves.push(m);
+                        break;
+                    } else break;
+                }
+            }
+            return moves;
+        }
+
+        getRookMoves(r, c) {
+            const moves = [];
+            const piece = this.getPiece(r, c);
+            const color = piece.color;
+            const dirs = [[-1, 0], [1, 0], [0, -1], [0, 1]];
+            for (let dir of dirs) {
+                for (let step = 1; step < 8; step++) {
+                    const nr = r + dir[0] * step;
+                    const nc = c + dir[1] * step;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                    if (this.isEmpty(nr, nc)) {
+                        moves.push(Move.fromCoords(r, c, nr, nc, piece));
+                    } else if (this.isEnemy(nr, nc, color)) {
+                        const m = Move.fromCoords(r, c, nr, nc, piece);
+                        m._isCapture = true;
+                        moves.push(m);
+                        break;
+                    } else break;
+                }
+            }
+            return moves;
+        }
+
+        getQueenMoves(r, c) {
+            return [...this.getRookMoves(r, c), ...this.getBishopMoves(r, c)];
+        }
+
+        getKingMoves(r, c) {
+            const moves = [];
+            const piece = this.getPiece(r, c);
+            const color = piece.color;
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            const kingRow = color === COLORS.WHITE ? 7 : 0;
+
+            const dirs = [
+                [-1, -1], [-1, 0], [-1, 1],
+                [0, -1], [0, 1],
+                [1, -1], [1, 0], [1, 1]
+            ];
+            for (let dir of dirs) {
+                const nr = r + dir[0];
+                const nc = c + dir[1];
+                if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                    if (this.isAttacked(nr, nc, opponent)) continue;
+                    if (this.isEmpty(nr, nc)) {
+                        moves.push(Move.fromCoords(r, c, nr, nc, piece));
+                    } else if (this.isEnemy(nr, nc, color)) {
+                        const m = Move.fromCoords(r, c, nr, nc, piece);
+                        m._isCapture = true;
+                        moves.push(m);
+                    }
+                }
+            }
+
+            if (r === kingRow && c === 4) {
+                const key = color === COLORS.WHITE ? 'K' : 'k';
+                if (this.castling[key] &&
+                    this.isEmpty(kingRow, 5) &&
+                    this.isEmpty(kingRow, 6)) {
+                    const rook = this.getPiece(kingRow, 7);
+                    if (rook && rook.piece === PIECES.ROOK && rook.color === color) {
+                        if (!this.isAttacked(kingRow, 4, opponent) &&
+                            !this.isAttacked(kingRow, 5, opponent) &&
+                            !this.isAttacked(kingRow, 6, opponent)) {
+                            const m = Move.fromCoords(r, c, kingRow, 6, piece);
+                            m.isCastling = 'kingside';
+                            moves.push(m);
+                        }
+                    }
+                }
+                const key2 = color === COLORS.WHITE ? 'Q' : 'q';
+                if (this.castling[key2] &&
+                    this.isEmpty(kingRow, 3) &&
+                    this.isEmpty(kingRow, 2) &&
+                    this.isEmpty(kingRow, 1)) {
+                    const rook = this.getPiece(kingRow, 0);
+                    if (rook && rook.piece === PIECES.ROOK && rook.color === color) {
+                        if (!this.isAttacked(kingRow, 4, opponent) &&
+                            !this.isAttacked(kingRow, 3, opponent) &&
+                            !this.isAttacked(kingRow, 2, opponent)) {
+                            const m = Move.fromCoords(r, c, kingRow, 2, piece);
+                            m.isCastling = 'queenside';
+                            moves.push(m);
+                        }
+                    }
+                }
+            }
+            return moves;
+        }
+
+        getMovesForPiece(r, c) {
+            const piece = this.getPiece(r, c);
+            if (!piece || piece.piece === PIECES.EMPTY) return [];
+            let raw = [];
+            switch (piece.piece) {
+                case PIECES.PAWN:
+                    raw = this.getPawnMoves(r, c);
+                    break;
+                case PIECES.KNIGHT:
+                    raw = this.getKnightMoves(r, c);
+                    break;
+                case PIECES.BISHOP:
+                    raw = this.getBishopMoves(r, c);
+                    break;
+                case PIECES.ROOK:
+                    raw = this.getRookMoves(r, c);
+                    break;
+                case PIECES.QUEEN:
+                    raw = this.getQueenMoves(r, c);
+                    break;
+                case PIECES.KING:
+                    raw = this.getKingMoves(r, c);
+                    break;
+            }
+            const legal = [];
+            for (let m of raw) {
+                if (this.isLegal(m)) legal.push(m);
+            }
+            return legal;
+        }
+
+        // ======== VALIDAÇÃO ========
+
+        isAttacked(row, col, byColor) {
+            const pawnDir = byColor === COLORS.WHITE ? 1 : -1;
+
+            for (let dc = -1; dc <= 1; dc += 2) {
+                const pr = row + pawnDir;
+                const pc = col + dc;
+                if (pr >= 0 && pr < 8 && pc >= 0 && pc < 8) {
+                    const p = this.getPiece(pr, pc);
+                    if (p && p.piece === PIECES.PAWN && p.color === byColor) return true;
+                }
+            }
+
+            const knightOffsets = [
+                [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+                [1, -2], [1, 2], [2, -1], [2, 1]
+            ];
+            for (let off of knightOffsets) {
+                const kr = row + off[0];
+                const kc = col + off[1];
+                if (kr >= 0 && kr < 8 && kc >= 0 && kc < 8) {
+                    const k = this.getPiece(kr, kc);
+                    if (k && k.piece === PIECES.KNIGHT && k.color === byColor) return true;
+                }
+            }
+
+            const lineDirs = [
+                [-1, 0], [1, 0], [0, -1], [0, 1],
+                [-1, -1], [-1, 1], [1, -1], [1, 1]
+            ];
+            for (let dir of lineDirs) {
+                const isDiagonal = dir[0] !== 0 && dir[1] !== 0;
+                for (let step = 1; step < 8; step++) {
+                    const nr = row + dir[0] * step;
+                    const nc = col + dir[1] * step;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                    const target = this.getPiece(nr, nc);
+                    if (target && target.piece !== PIECES.EMPTY) {
+                        if (target.color === byColor) {
+                            if (isDiagonal && (target.piece === PIECES.BISHOP || target.piece === PIECES.QUEEN))
+                                return true;
+                            if (!isDiagonal && (target.piece === PIECES.ROOK || target.piece === PIECES.QUEEN))
+                                return true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            const kingDirs = [
+                [-1, -1], [-1, 0], [-1, 1],
+                [0, -1], [0, 1],
+                [1, -1], [1, 0], [1, 1]
+            ];
+            for (let dir of kingDirs) {
+                const kr = row + dir[0];
+                const kc = col + dir[1];
+                if (kr >= 0 && kr < 8 && kc >= 0 && kc < 8) {
+                    const king = this.getPiece(kr, kc);
+                    if (king && king.piece === PIECES.KING && king.color === byColor) return true;
+                }
+            }
+            return false;
+        }
+
+        isInCheck(color) {
+            const c = color || this.turn;
+            const key = c === COLORS.WHITE ? 'white' : 'black';
+            const kp = this.kingPositions[key];
+            if (!kp) return false;
+            const opp = c === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            return this.isAttacked(kp.row, kp.col, opp);
+        }
+
+        isLegal(move) {
+            const nb = this.clone();
+            nb.applyMove(move);
+            return !nb.isInCheck();
+        }
+
+        isCheckmate(color) {
+            const c = color || this.turn;
+            const moves = this.getAllMoves(c);
+            return moves.length === 0 && this.isInCheck(c);
+        }
+
+        isStalemate(color) {
+            const c = color || this.turn;
+            const moves = this.getAllMoves(c);
+            return moves.length === 0 && !this.isInCheck(c);
+        }
+
+        // ======== APLICAR MOVIMENTO ========
+        applyMove(move) {
+            const piece = this.getPiece(move.fromRow, move.fromCol);
+            if (!piece) return;
+
+            if (move.isEnPassant) {
+                this.setPiece(move.fromRow, move.toCol, PIECES.EMPTY, 0);
+            }
+
+            if (move.isCastling) {
+                const row = move.fromRow;
+                if (move.isCastling === 'kingside') {
+                    this.setPiece(row, 7, PIECES.EMPTY, 0);
+                    this.setPiece(row, 5, PIECES.ROOK, piece.color);
+                } else {
+                    this.setPiece(row, 0, PIECES.EMPTY, 0);
+                    this.setPiece(row, 3, PIECES.ROOK, piece.color);
+                }
+            }
+
+            if (move.promotion) {
+                this.setPiece(move.toRow, move.toCol, move.promotion, piece.color);
+            } else {
+                this.setPiece(move.toRow, move.toCol, piece.piece, piece.color);
+            }
+            this.setPiece(move.fromRow, move.fromCol, PIECES.EMPTY, 0);
+
+            if (piece.piece === PIECES.KING) {
+                const key = piece.color === COLORS.WHITE ? 'white' : 'black';
+                this.kingPositions[key] = { row: move.toRow, col: move.toCol };
+                if (piece.color === COLORS.WHITE) {
+                    this.castling.K = false;
+                    this.castling.Q = false;
+                } else {
+                    this.castling.k = false;
+                    this.castling.q = false;
+                }
+            }
+
+            if (move.fromRow === 7 && move.fromCol === 0) this.castling.Q = false;
+            if (move.fromRow === 7 && move.fromCol === 7) this.castling.K = false;
+            if (move.fromRow === 0 && move.fromCol === 0) this.castling.q = false;
+            if (move.fromRow === 0 && move.fromCol === 7) this.castling.k = false;
+            if (move.toRow === 7 && move.toCol === 0) this.castling.Q = false;
+            if (move.toRow === 7 && move.toCol === 7) this.castling.K = false;
+            if (move.toRow === 0 && move.toCol === 0) this.castling.q = false;
+            if (move.toRow === 0 && move.toCol === 7) this.castling.k = false;
+
+            this.enPassant = null;
+            if (move.isDoublePawnPush) {
+                const dir = piece.color === COLORS.WHITE ? -1 : 1;
+                this.enPassant = { row: move.fromRow + dir, col: move.fromCol };
+            }
+
+            const captured = this.getPiece(move.toRow, move.toCol);
+            if (piece.piece === PIECES.PAWN || (captured && captured.piece !== PIECES.EMPTY)) {
+                this.halfMoveClock = 0;
+            } else {
+                this.halfMoveClock++;
+            }
+
+            this.turn = this.turn === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            if (this.turn === COLORS.WHITE) this.fullMoveNumber++;
+
+            this.moveHistory.push(move);
+            const fen = this.toFEN();
+            this.positionHistory.push(fen);
+            this.evaluationCache = new Map();
+        }
+
+        // ======== TODOS OS MOVIMENTOS ========
+        getAllMoves(color) {
+            const c = color || this.turn;
+            const moves = [];
+            for (let r = 0; r < 8; r++) {
+                for (let c2 = 0; c2 < 8; c2++) {
+                    const p = this.getPiece(r, c2);
+                    if (p.piece === PIECES.EMPTY || p.color !== c) continue;
+                    const pm = this.getMovesForPiece(r, c2);
+                    moves.push(...pm);
+                }
+            }
+            return moves;
+        }
+
+        getCaptureMoves(color) {
+            const c = color || this.turn;
+            const moves = [];
+            const allMoves = this.getAllMoves(c);
+            for (let move of allMoves) {
+                const target = this.getPiece(move.toRow, move.toCol);
+                if (target && target.piece !== PIECES.EMPTY) {
+                    moves.push(move);
+                }
+            }
+            return moves;
+        }
+
+        // ======== STATIC EXCHANGE EVALUATION (SEE) ========
+        see(move) {
+            const target = this.getPiece(move.toRow, move.toCol);
+            if (!target || target.piece === PIECES.EMPTY) {
+                if (move.promotion) {
+                    return VALUE[PIECES.QUEEN] - VALUE[PIECES.PAWN];
+                }
+                return 0;
+            }
+
+            const targetValue = VALUE[target.piece] || 0;
+            const color = this.turn;
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+
+            const attackers = this.countAttackers(move.toRow, move.toCol, opponent);
+            const defenders = this.countAttackers(move.toRow, move.toCol, color);
+
+            let seeScore = targetValue;
+
+            // Se a peça está defendida, calcula a sequência de recapturas
+            if (defenders > 0 && attackers > 0) {
+                const nb = this.clone();
+                nb.applyMove(move);
+                const recaptures = nb.getCaptureMoves(opponent);
+                let bestRecapture = 0;
+                for (let recapture of recaptures) {
+                    if (recapture.toRow === move.toRow && recapture.toCol === move.toCol) {
+                        const recapturedValue = VALUE[recapture.piece.piece] || 0;
+                        if (recapturedValue > bestRecapture) {
+                            bestRecapture = recapturedValue;
+                        }
+                    }
+                }
+                seeScore -= bestRecapture;
+            }
+
+            return seeScore;
+        }
+
+        // ======== QUIESCENCE SEARCH (COM EXTENSÃO TÁTICA) ========
+        quiescenceSearch(board, alpha, beta, color, depth) {
+            if (depth <= 0) return board.evaluate(color);
+
+            const standPat = board.evaluate(color);
+            if (standPat >= beta) return beta;
+            if (alpha < standPat) alpha = standPat;
+
+            const captures = board.getCaptureMoves(color);
+            if (captures.length === 0) return standPat;
+
+            // Ordena capturas por SEE + valor da peça capturada
+            const sortedCaptures = captures.slice().sort((a, b) => {
+                const seeA = board.see(a);
+                const seeB = board.see(b);
+                const capA = board.getPiece(a.toRow, a.toCol);
+                const capB = board.getPiece(b.toRow, b.toCol);
+                const valA = capA ? VALUE[capA.piece] || 0 : 0;
+                const valB = capB ? VALUE[capB.piece] || 0 : 0;
+                return (seeB + valB) - (seeA + valA);
+            });
+
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            let localAlpha = alpha;
+            let localBeta = beta;
+
+            for (let move of sortedCaptures) {
+                // Só avalia capturas com SEE positivo OU que capturam peças de alto valor
+                const seeScore = board.see(move);
+                const target = board.getPiece(move.toRow, move.toCol);
+                const targetValue = target ? VALUE[target.piece] || 0 : 0;
+
+                if (seeScore <= 0 && targetValue < 300) continue;
+
+                const nb = board.clone();
+                nb.applyMove(move);
+
+                // Extensão automática para capturas de peças de alto valor
+                let extendedDepth = depth - 1;
+                if (targetValue >= 500) {
+                    extendedDepth = Math.min(depth, MAX_QUIESCENCE_DEPTH) - 1;
+                }
+
+                const score = -this.quiescenceSearch(nb, -localBeta, -localAlpha, opponent, extendedDepth);
+
+                if (score >= localBeta) return localBeta;
+                if (score > localAlpha) localAlpha = score;
+            }
+
+            return localAlpha;
+        }
+
+        // ======== AVALIAÇÃO COMPLETA ========
+
+        getPositionalBonus(piece, row, col, color) {
+            let r = row,
+                c = col;
+            if (color === COLORS.BLACK) { r = 7 - row;
+                c = 7 - col; }
+            switch (piece) {
+                case PIECES.PAWN: return TABLES.PAWN[r][c] || 0;
+                case PIECES.KNIGHT: return TABLES.KNIGHT[r][c] || 0;
+                case PIECES.BISHOP: return TABLES.BISHOP[r][c] || 0;
+                case PIECES.ROOK: return TABLES.ROOK[r][c] || 0;
+                case PIECES.QUEEN: return TABLES.QUEEN[r][c] || 0;
+                case PIECES.KING: return TABLES.KING[r][c] || 0;
+                default: return 0;
+            }
+        }
+
+        evaluate(color) {
+            const c = color || this.turn;
+            const opponent = c === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+
+            const key = this.toFEN();
+            if (this.evaluationCache.has(key)) {
+                return this.evaluationCache.get(key);
+            }
+
+            let score = 0;
+
+            // 1. MATERIAL + POSIÇÃO
+            for (let r = 0; r < 8; r++) {
+                for (let c2 = 0; c2 < 8; c2++) {
+                    const p = this.getPiece(r, c2);
+                    if (p.piece === PIECES.EMPTY) continue;
+                    let val = VALUE[p.piece] || 0;
+                    val += this.getPositionalBonus(p.piece, r, c2, p.color);
+                    if (p.color === COLORS.WHITE) score += val;
+                    else score -= val;
+                }
+            }
+
+            // 2. MOBILIDADE
+            const myMoves = this.getAllMoves(c);
+            const oppMoves = this.getAllMoves(opponent);
+            score += (myMoves.length - oppMoves.length) * 2;
+
+            // 3. SEGURANÇA DO REI
+            const myKing = this.kingPositions[c === COLORS.WHITE ? 'white' : 'black'];
+            if (myKing) {
+                const kingRow = myKing.row;
+                const kingCol = myKing.col;
+                const pawnDir = c === COLORS.WHITE ? -1 : 1;
+                let shield = 0;
+                for (let dc = -1; dc <= 1; dc++) {
+                    const pr = kingRow + pawnDir;
+                    const pc = kingCol + dc;
+                    if (pr >= 0 && pr < 8 && pc >= 0 && pc < 8) {
+                        const p = this.getPiece(pr, pc);
+                        if (p && p.piece === PIECES.PAWN && p.color === c) {
+                            shield += 30;
+                        }
+                    }
+                }
+                score += shield;
+            }
+
+            // 4. PEÇAS DEFENDIDAS X ATACADAS
+            for (let r = 0; r < 8; r++) {
+                for (let c2 = 0; c2 < 8; c2++) {
+                    const p = this.getPiece(r, c2);
+                    if (p.piece === PIECES.EMPTY || p.color !== c) continue;
+
+                    const attackers = this.countAttackers(r, c2, opponent);
+                    const defenders = this.countAttackers(r, c2, c);
+
+                    if (attackers > defenders) {
+                        const val = VALUE[p.piece] || 0;
+                        score -= val * 0.4;
+                        if (defenders === 0) {
+                            score -= val * 0.3;
+                        }
+                    } else if (defenders > attackers) {
+                        const val = VALUE[p.piece] || 0;
+                        score += val * 0.05;
+                    }
+                }
+            }
+
+            // 5. CONTROLE DO CENTRO
+            const center = [[3, 3], [3, 4], [4, 3], [4, 4]];
+            for (let cs of center) {
+                const p = this.getPiece(cs[0], cs[1]);
+                if (p && p.piece !== PIECES.EMPTY) {
+                    if (p.color === c) score += 20;
+                    else score -= 20;
+                }
+            }
+
+            // 6. PEÕES PASSADOS
+            for (let r = 0; r < 8; r++) {
+                for (let c2 = 0; c2 < 8; c2++) {
+                    const p = this.getPiece(r, c2);
+                    if (p.piece !== PIECES.PAWN || p.color !== c) continue;
+
+                    const isWhite = p.color === COLORS.WHITE;
+                    const promoRow = isWhite ? 0 : 7;
+                    const dir = isWhite ? -1 : 1;
+
+                    let isPassed = true;
+                    for (let rr = r + dir; (isWhite ? rr >= 0 : rr < 8); rr += dir) {
+                        for (let cc = Math.max(0, c2 - 1); cc <= Math.min(7, c2 + 1); cc++) {
+                            const op = this.getPiece(rr, cc);
+                            if (op && op.piece === PIECES.PAWN && op.color === opponent) {
+                                isPassed = false;
+                                break;
+                            }
+                        }
+                        if (!isPassed) break;
+                    }
+
+                    if (isPassed) {
+                        const dist = Math.abs(r - promoRow);
+                        score += (7 - dist) * 20;
+                    }
+                }
+            }
+
+            // 7. PEÕES DOBRADOS E ISOLADOS
+            for (let c2 = 0; c2 < 8; c2++) {
+                let pawns = 0;
+                for (let r = 0; r < 8; r++) {
+                    const p = this.getPiece(r, c2);
+                    if (p && p.piece === PIECES.PAWN && p.color === c) {
+                        pawns++;
+                    }
+                }
+                if (pawns > 1) {
+                    score -= 20 * (pawns - 1);
+                }
+                if (pawns === 0) {
+                    let hasAdjacent = false;
+                    for (let dc = -1; dc <= 1; dc += 2) {
+                        const nc = c2 + dc;
+                        if (nc >= 0 && nc < 8) {
+                            for (let r = 0; r < 8; r++) {
+                                const p = this.getPiece(r, nc);
+                                if (p && p.piece === PIECES.PAWN && p.color === c) {
+                                    hasAdjacent = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hasAdjacent) break;
+                    }
+                    if (!hasAdjacent) {
+                        score -= 15;
+                    }
+                }
+            }
+
+            // 8. BISPOS PAREADOS
+            const bishops = [];
+            for (let r = 0; r < 8; r++) {
+                for (let c2 = 0; c2 < 8; c2++) {
+                    const p = this.getPiece(r, c2);
+                    if (p.piece === PIECES.BISHOP && p.color === c) {
+                        bishops.push({ row: r, col: c2 });
+                    }
+                }
+            }
+            if (bishops.length === 2) {
+                score += 30;
+            }
+
+            // 9. COLUNAS ABERTAS (TORRES)
+            for (let col = 0; col < 8; col++) {
+                let hasPawn = false;
+                for (let r = 0; r < 8; r++) {
+                    const p = this.getPiece(r, col);
+                    if (p && p.piece === PIECES.PAWN) {
+                        hasPawn = true;
+                        break;
+                    }
+                }
+                if (!hasPawn) {
+                    for (let r = 0; r < 8; r++) {
+                        const p = this.getPiece(r, col);
+                        if (p && p.piece === PIECES.ROOK && p.color === c) {
+                            score += 30;
+                        }
+                    }
+                }
+            }
+
+            // 10. ESPAÇO
+            for (let r = 2; r < 6; r++) {
+                for (let c2 = 2; c2 < 6; c2++) {
+                    const p = this.getPiece(r, c2);
+                    if (p && p.piece !== PIECES.EMPTY) {
+                        if (p.color === c) score += 5;
+                        else score -= 5;
+                    }
+                }
+            }
+
+            this.evaluationCache.set(key, score);
+            return score;
+        }
+
+        // ======== CONTAGEM DE ATACANTES ========
+        countAttackers(row, col, byColor) {
+            let count = 0;
+            const pawnDir = byColor === COLORS.WHITE ? 1 : -1;
+
+            for (let dc = -1; dc <= 1; dc += 2) {
+                const pr = row + pawnDir;
+                const pc = col + dc;
+                if (pr >= 0 && pr < 8 && pc >= 0 && pc < 8) {
+                    const p = this.getPiece(pr, pc);
+                    if (p && p.piece === PIECES.PAWN && p.color === byColor) count++;
+                }
+            }
+
+            const knightOffsets = [
+                [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+                [1, -2], [1, 2], [2, -1], [2, 1]
+            ];
+            for (let off of knightOffsets) {
+                const kr = row + off[0];
+                const kc = col + off[1];
+                if (kr >= 0 && kr < 8 && kc >= 0 && kc < 8) {
+                    const k = this.getPiece(kr, kc);
+                    if (k && k.piece === PIECES.KNIGHT && k.color === byColor) count++;
+                }
+            }
+
+            const lineDirs = [
+                [-1, 0], [1, 0], [0, -1], [0, 1],
+                [-1, -1], [-1, 1], [1, -1], [1, 1]
+            ];
+            for (let dir of lineDirs) {
+                const isDiagonal = dir[0] !== 0 && dir[1] !== 0;
+                for (let step = 1; step < 8; step++) {
+                    const nr = row + dir[0] * step;
+                    const nc = col + dir[1] * step;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) break;
+                    const target = this.getPiece(nr, nc);
+                    if (target && target.piece !== PIECES.EMPTY) {
+                        if (target.color === byColor) {
+                            if (isDiagonal && (target.piece === PIECES.BISHOP || target.piece === PIECES.QUEEN))
+                                count++;
+                            if (!isDiagonal && (target.piece === PIECES.ROOK || target.piece === PIECES.QUEEN))
+                                count++;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            const kingDirs = [
+                [-1, -1], [-1, 0], [-1, 1],
+                [0, -1], [0, 1],
+                [1, -1], [1, 0], [1, 1]
+            ];
+            for (let dir of kingDirs) {
+                const kr = row + dir[0];
+                const kc = col + dir[1];
+                if (kr >= 0 && kr < 8 && kc >= 0 && kc < 8) {
+                    const king = this.getPiece(kr, kc);
+                    if (king && king.piece === PIECES.KING && king.color === byColor) count++;
+                }
+            }
+            return count;
+        }
+
+        // ======== DETECTAR PEÇAS DE ALTO VALOR INDEFESAS ========
+        findUndefendedHighValuePieces(color) {
+            const pieces = [];
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+
+            for (let r = 0; r < 8; r++) {
+                for (let c = 0; c < 8; c++) {
+                    const p = this.getPiece(r, c);
+                    if (p.piece === PIECES.EMPTY || p.color !== opponent) continue;
+
+                    const val = VALUE[p.piece] || 0;
+                    if (val >= 300) {
+                        const defenders = this.countAttackers(r, c, opponent);
+                        const attackers = this.countAttackers(r, c, color);
+                        if (defenders === 0 || attackers > defenders) {
+                            pieces.push({ row: r, col: c, piece: p, value: val });
+                        }
+                    }
+                }
+            }
+
+            pieces.sort((a, b) => b.value - a.value);
+            return pieces;
+        }
+
+        // ======== DETECTAR GARFOS ========
+        detectForks(color) {
+            const moves = this.getAllMoves(color);
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            const forks = [];
+
+            for (let move of moves) {
+                const nb = this.clone();
+                nb.applyMove(move);
+
+                let targets = 0;
+                let targetValue = 0;
+                for (let r = 0; r < 8; r++) {
+                    for (let c = 0; c < 8; c++) {
+                        const p = nb.getPiece(r, c);
+                        if (p && p.piece !== PIECES.EMPTY && p.color === opponent) {
+                            const val = VALUE[p.piece] || 0;
+                            if (val >= 300) {
+                                targets++;
+                                targetValue += val;
+                            }
+                        }
+                    }
+                }
+
+                if (targets >= 2) {
+                    move._isTactical = true;
+                    forks.push({ move: move, targets: targets, value: targetValue });
+                }
+            }
+
+            forks.sort((a, b) => b.value - a.value);
+            return forks;
+        }
+
+        // ======== DETECTAR CRAVADAS ========
+        detectPins(color) {
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            const king = this.kingPositions[color === COLORS.WHITE ? 'white' : 'black'];
+            if (!king) return [];
+
+            const pins = [];
+
+            for (let r = 0; r < 8; r++) {
+                for (let c = 0; c < 8; c++) {
+                    const p = this.getPiece(r, c);
+                    if (p.piece === PIECES.EMPTY || p.color !== opponent) continue;
+
+                    // Verifica se a peça está entre o rei e uma peça que ataca
+                    if (this.isAttacked(king.row, king.col, opponent)) {
+                        const nb = this.clone();
+                        nb.setPiece(r, c, PIECES.EMPTY, 0);
+                        if (!nb.isInCheck(color)) {
+                            pins.push({ row: r, col: c, piece: p });
+                        }
+                    }
+                }
+            }
+
+            return pins;
+        }
+
+        // ======== DETECTAR ATAQUES DESCOBERTOS ========
+        detectDiscoveredAttacks(color) {
+            const moves = this.getAllMoves(color);
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            const discovered = [];
+
+            for (let move of moves) {
+                const nb = this.clone();
+                nb.applyMove(move);
+
+                // Verifica se o movimento revelou um ataque a uma peça de alto valor
+                for (let r = 0; r < 8; r++) {
+                    for (let c = 0; c < 8; c++) {
+                        const p = nb.getPiece(r, c);
+                        if (p && p.piece !== PIECES.EMPTY && p.color === opponent) {
+                            const val = VALUE[p.piece] || 0;
+                            if (val >= 500) {
+                                // Verifica se a peça estava bloqueada antes
+                                const old = this.getPiece(r, c);
+                                if (!old || old.piece === PIECES.EMPTY) {
+                                    discovered.push({ move: move, target: p, value: val });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            discovered.sort((a, b) => b.value - a.value);
+            return discovered;
+        }
+
+        // ======== FIND CHECKING PIECES ========
+        findCheckingPieces() {
+            const color = this.turn;
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            const king = this.kingPositions[color === COLORS.WHITE ? 'white' : 'black'];
+            if (!king) return [];
+
+            const pieces = [];
+            for (let r = 0; r < 8; r++) {
+                for (let c = 0; c < 8; c++) {
+                    const p = this.getPiece(r, c);
+                    if (p.piece === PIECES.EMPTY || p.color !== opponent) continue;
+
+                    const nb = this.clone();
+                    nb.setPiece(r, c, PIECES.EMPTY, 0);
+                    if (!nb.isInCheck(color)) {
+                        pieces.push({ row: r, col: c, piece: p });
+                    }
+                }
+            }
+            return pieces;
+        }
+
+        // ======== FEN ========
+        loadFEN(fen) {
+            const parts = fen.split(' ');
+            const boardPart = parts[0];
+            const turn = parts[1] || 'w';
+            const castlingPart = parts[2] || '-';
+            const enPassantPart = parts[3] || '-';
+            const halfMove = parseInt(parts[4]) || 0;
+            const fullMove = parseInt(parts[5]) || 1;
+
+            const b = [];
+            const rows = boardPart.split('/');
+            const map = {
+                'P': PIECES.PAWN, 'N': PIECES.KNIGHT, 'B': PIECES.BISHOP,
+                'R': PIECES.ROOK, 'Q': PIECES.QUEEN, 'K': PIECES.KING
+            };
+
+            for (let r = 0; r < 8; r++) {
+                b[r] = [];
+                let col = 0;
+                const rowStr = rows[r] || '';
+                for (let i = 0; i < rowStr.length; i++) {
+                    const ch = rowStr[i];
+                    if (ch >= '1' && ch <= '8') {
+                        const empty = parseInt(ch);
+                        for (let e = 0; e < empty; e++) {
+                            b[r][col + e] = { piece: PIECES.EMPTY, color: 0 };
+                        }
+                        col += empty;
+                    } else {
+                        const isWhite = ch === ch.toUpperCase();
+                        b[r][col] = {
+                            piece: map[ch.toUpperCase()] || PIECES.EMPTY,
+                            color: isWhite ? COLORS.WHITE : COLORS.BLACK
+                        };
+                        if (b[r][col].piece === PIECES.KING) {
+                            const key = isWhite ? 'white' : 'black';
+                            this.kingPositions[key] = { row: r, col: col };
+                        }
+                        col++;
+                    }
+                }
+            }
+            this.board = b;
+
+            this.turn = turn === 'w' ? COLORS.WHITE : COLORS.BLACK;
+
+            this.castling = {
+                K: castlingPart.includes('K'),
+                Q: castlingPart.includes('Q'),
+                k: castlingPart.includes('k'),
+                q: castlingPart.includes('q')
+            };
+
+            if (enPassantPart !== '-') {
+                const col = FILES.indexOf(enPassantPart[0]);
+                const row = 8 - parseInt(enPassantPart[1]);
+                this.enPassant = { row, col };
+            } else {
+                this.enPassant = null;
+            }
+
+            this.halfMoveClock = halfMove;
+            this.fullMoveNumber = fullMove;
+            this.evaluationCache = new Map();
+        }
+
+        toFEN() {
+            let fen = '';
+            for (let r = 0; r < 8; r++) {
+                let empty = 0;
+                for (let c = 0; c < 8; c++) {
+                    const p = this.getPiece(r, c);
+                    if (p.piece === PIECES.EMPTY) {
+                        empty++;
+                    } else {
+                        if (empty > 0) {
+                            fen += empty;
+                            empty = 0;
+                        }
+                        const symbols = { 1: 'P', 2: 'N', 3: 'B', 4: 'R', 5: 'Q', 6: 'K' };
+                        let ch = symbols[p.piece];
+                        if (p.color === COLORS.BLACK) ch = ch.toLowerCase();
+                        fen += ch;
+                    }
+                }
+                if (empty > 0) fen += empty;
+                if (r < 7) fen += '/';
+            }
+
+            fen += ' ' + (this.turn === COLORS.WHITE ? 'w' : 'b');
+            fen += ' ' + this.getCastlingFEN();
+            fen += ' ' + this.getEnPassantFEN();
+            fen += ' ' + this.halfMoveClock;
+            fen += ' ' + this.fullMoveNumber;
+
+            return fen;
+        }
+
+        getCastlingFEN() {
+            let s = '';
+            if (this.castling.K) s += 'K';
+            if (this.castling.Q) s += 'Q';
+            if (this.castling.k) s += 'k';
+            if (this.castling.q) s += 'q';
+            return s || '-';
+        }
+
+        getEnPassantFEN() {
+            if (!this.enPassant) return '-';
+            return FILES[this.enPassant.col] + (8 - this.enPassant.row);
+        }
+
+        // ======== MINIMAX COM EXTENSÃO TÁTICA ========
+
+        minimax(board, depth, alpha, beta, isMaximizing, color) {
+            if (board.isCheckmate(color)) {
+                return isMaximizing ? -999999 + depth : 999999 - depth;
+            }
+            if (board.isStalemate(color)) return 0;
+            if (board.isDraw()) return 0;
+            if (depth <= 0) {
+                return board.quiescenceSearch(board, alpha, beta, color, 2);
+            }
+
+            const moves = board.getAllMoves(color);
+            if (moves.length === 0) return 0;
+
+            // ==========================================
+            // DETECÇÃO DE MOVIMENTOS TÁTICOS
+            // ==========================================
+            const undefendedPieces = board.findUndefendedHighValuePieces(color);
+            const forks = board.detectForks(color);
+            const pins = board.detectPins(color);
+            const discovered = board.detectDiscoveredAttacks(color);
+
+            // Marca movimentos táticos
+            for (let move of moves) {
+                // Captura de peça indefesa
+                const target = board.getPiece(move.toRow, move.toCol);
+                if (target && target.piece !== PIECES.EMPTY) {
+                    const val = VALUE[target.piece] || 0;
+                    if (val >= 300) {
+                        const defenders = board.countAttackers(move.toRow, move.toCol, target.color);
+                        if (defenders === 0) {
+                            move._isTactical = true;
+                        }
+                    }
+                }
+
+                // Garfo
+                for (let fork of forks) {
+                    if (fork.move.equals(move)) {
+                        move._isTactical = true;
+                        move._orderScore += 500;
+                    }
+                }
+
+                // Cravada
+                for (let pin of pins) {
+                    if (move.fromRow === pin.row && move.fromCol === pin.col) {
+                        move._isTactical = true;
+                        move._orderScore += 300;
+                    }
+                }
+
+                // Ataque descoberto
+                for (let disc of discovered) {
+                    if (disc.move.equals(move)) {
+                        move._isTactical = true;
+                        move._orderScore += 400;
+                    }
+                }
+            }
+
+            // ==========================================
+            // ORDENAÇÃO DE MOVIMENTOS
+            // ==========================================
+            const sortedMoves = moves.slice().sort((a, b) => {
+                // 1. Xeque-mate (detectado pelo minimax)
+                // 2. Promoções
+                const promoA = a.promotion ? 1000 : 0;
+                const promoB = b.promotion ? 1000 : 0;
+
+                // 3. Capturas (SEE)
+                const seeA = board.see(a);
+                const seeB = board.see(b);
+
+                // 4. Capturas de peças de alto valor
+                const capA = board.getPiece(a.toRow, a.toCol);
+                const capB = board.getPiece(b.toRow, b.toCol);
+                const valA = capA ? VALUE[capA.piece] || 0 : 0;
+                const valB = capB ? VALUE[capB.piece] || 0 : 0;
+
+                // 5. Movimentos táticos
+                const tacticalA = a._isTactical ? 200 : 0;
+                const tacticalB = b._isTactical ? 200 : 0;
+
+                // 6. Xeques
+                const nbA = board.clone();
+                nbA.applyMove(a);
+                const nbB = board.clone();
+                nbB.applyMove(b);
+                const checkA = nbA.isInCheck(color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE) ? 150 : 0;
+                const checkB = nbB.isInCheck(color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE) ? 150 : 0;
+
+                return (promoB + seeB + valB + tacticalB + checkB) -
+                    (promoA + seeA + valA + tacticalA + checkA);
+            });
+
+            const topMoves = sortedMoves.slice(0, MAX_MOVES);
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+
+            let localAlpha = alpha;
+            let localBeta = beta;
+
+            if (isMaximizing) {
+                let maxEval = -Infinity;
+                for (let move of topMoves) {
+                    const nb = board.clone();
+                    nb.applyMove(move);
+
+                    // EXTENSÃO TÁTICA: aumenta profundidade para movimentos táticos
+                    let extendedDepth = depth - 1;
+                    if (move._isTactical || move._isCapture || move._isCheck || move.promotion) {
+                        // Verifica se há peças de alto valor em jogo
+                        const target = board.getPiece(move.toRow, move.toCol);
+                        if (target) {
+                            const val = VALUE[target.piece] || 0;
+                            if (val >= 500) {
+                                extendedDepth = Math.min(depth, MAX_DEPTH + 1) - 1;
+                            }
+                        }
+                    }
+
+                    const evalScore = this.minimax(nb, extendedDepth, localAlpha, localBeta, false, opponent);
+                    maxEval = Math.max(maxEval, evalScore);
+                    localAlpha = Math.max(localAlpha, evalScore);
+                    if (localBeta <= localAlpha) break;
+                }
+                return maxEval;
+            } else {
+                let minEval = Infinity;
+                for (let move of topMoves) {
+                    const nb = board.clone();
+                    nb.applyMove(move);
+
+                    let extendedDepth = depth - 1;
+                    if (move._isTactical || move._isCapture || move._isCheck || move.promotion) {
+                        const target = board.getPiece(move.toRow, move.toCol);
+                        if (target) {
+                            const val = VALUE[target.piece] || 0;
+                            if (val >= 500) {
+                                extendedDepth = Math.min(depth, MAX_DEPTH + 1) - 1;
+                            }
+                        }
+                    }
+
+                    const evalScore = this.minimax(nb, extendedDepth, localAlpha, localBeta, true, opponent);
+                    minEval = Math.min(minEval, evalScore);
+                    localBeta = Math.min(localBeta, evalScore);
+                    if (localBeta <= localAlpha) break;
+                }
+                return minEval;
+            }
+        }
+
+        // ======== GET BEST MOVE COM ANÁLISE TÁTICA ========
+        getBestMove(depth) {
+            depth = depth || 3;
+            const color = this.turn;
+            const opponent = color === COLORS.WHITE ? COLORS.BLACK : COLORS.WHITE;
+            const moves = this.getAllMoves(color);
+
+            if (moves.length === 0) return null;
+
+            // ==========================================
+            // DETECÇÃO DE XEQUE-MATE IMEDIATO
+            // ==========================================
+            for (let move of moves) {
+                const nb = this.clone();
+                nb.applyMove(move);
+                if (nb.isCheckmate(color)) {
+                    return move;
+                }
+            }
+
+            // ==========================================
+            // DETECÇÃO DE CAPTURA DE RAINHA INDEFESA
+            // ==========================================
+            const undefended = this.findUndefendedHighValuePieces(color);
+            for (let move of moves) {
+                for (let u of undefended) {
+                    if (move.toRow === u.row && move.toCol === u.col) {
+                        const val = VALUE[u.piece.piece] || 0;
+                        if (val >= 900) {
+                            // Captura de rainha indefesa - prioridade máxima
+                            const nb = this.clone();
+                            nb.applyMove(move);
+                            if (!nb.isInCheck(color)) {
+                                return move;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ==========================================
+            // DETECÇÃO DE GARFOS
+            // ==========================================
+            const forks = this.detectForks(color);
+            if (forks.length > 0) {
+                const bestFork = forks[0];
+                if (bestFork.value >= 900) {
+                    const nb = this.clone();
+                    nb.applyMove(bestFork.move);
+                    if (!nb.isInCheck(color)) {
+                        return bestFork.move;
+                    }
+                }
+            }
+
+            // ==========================================
+            // VERIFICA SE ESTÁ EM XEQUE
+            // ==========================================
+            const inCheck = this.isInCheck(color);
+
+            let validMoves = moves;
+            if (inCheck) {
+                validMoves = [];
+                for (let move of moves) {
+                    const nb = this.clone();
+                    nb.applyMove(move);
+                    if (!nb.isInCheck(color)) {
+                        validMoves.push(move);
+                    }
+                }
+                if (validMoves.length === 0) return null;
+            }
+
+            // ==========================================
+            // ORDENAÇÃO DE MOVIMENTOS
+            // ==========================================
+            for (let move of validMoves) {
+                let orderScore = 0;
+
+                // Captura com SEE positivo
+                const target = this.getPiece(move.toRow, move.toCol);
+                if (target && target.piece !== PIECES.EMPTY) {
+                    const seeScore = this.see(move);
+                    move._seeScore = seeScore;
+                    if (seeScore > 0) {
+                        orderScore += 500 + seeScore;
+                    } else if (seeScore < 0) {
+                        orderScore -= 200;
+                    }
+
+                    // Captura de peça de alto valor
+                    const val = VALUE[target.piece] || 0;
+                    if (val >= 500) {
+                        orderScore += val * 0.5;
+                    }
+                }
+
+                // Promoção
+                if (move.promotion) {
+                    orderScore += 1000;
+                }
+
+                // Xeque
+                const nb = this.clone();
+                nb.applyMove(move);
+                if (nb.isInCheck(opponent)) {
+                    orderScore += 300;
+                    move._isCheck = true;
+                }
+
+                // Roque
+                if (move.isCastling) {
+                    orderScore += 200;
+                }
+
+                // Movimento tático
+                if (move._isTactical) {
+                    orderScore += 400;
+                }
+
+                // Desenvolvimento (abertura)
+                const startRow = color === COLORS.WHITE ? 7 : 0;
+                const isKnight = move.piece.piece === PIECES.KNIGHT;
+                const isBishop = move.piece.piece === PIECES.BISHOP;
+                if ((isKnight || isBishop) && move.fromRow === startRow) {
+                    orderScore += 100;
+                }
+
+                // Controle do centro
+                const center = [[3, 3], [3, 4], [4, 3], [4, 4]];
+                for (let cs of center) {
+                    if (move.toRow === cs[0] && move.toCol === cs[1]) {
+                        orderScore += 50;
+                        break;
+                    }
+                }
+
+                move._orderScore = orderScore;
+            }
+
+            validMoves.sort((a, b) => (b._orderScore || 0) - (a._orderScore || 0));
+
+            // ==========================================
+            // BUSCA MINIMAX COM EXTENSÃO TÁTICA
+            // ==========================================
+            let bestMove = null;
+            let bestScore = -Infinity;
+            let alpha = -Infinity;
+            let beta = Infinity;
+
+            const searchMoves = validMoves.slice(0, 15);
+
+            // Aumenta a profundidade se houver táticas
+            let searchDepth = depth;
+            const hasTactics = validMoves.some(m => m._isTactical || m._isCapture || m._isCheck || m.promotion);
+            if (hasTactics) {
+                searchDepth = Math.min(depth + 1, MAX_DEPTH);
+            }
+
+            for (let move of searchMoves) {
+                const nb = this.clone();
+                nb.applyMove(move);
+
+                // Extensão para movimentos táticos
+                let extendedDepth = searchDepth - 1;
+                if (move._isTactical || move._isCapture || move._isCheck || move.promotion) {
+                    const target = this.getPiece(move.toRow, move.toCol);
+                    if (target) {
+                        const val = VALUE[target.piece] || 0;
+                        if (val >= 500) {
+                            extendedDepth = Math.min(searchDepth, MAX_DEPTH + 1) - 1;
+                        }
+                    }
+                }
+
+                let score;
+                if (inCheck) {
+                    score = -this.minimax(nb, extendedDepth, -beta, -alpha, false, opponent);
+                } else {
+                    score = -this.minimax(nb, extendedDepth, -beta, -alpha, false, opponent);
+                }
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestMove = move;
+                }
+
+                if (score > alpha) alpha = score;
+                if (alpha >= beta) break;
+            }
+
+            return bestMove || validMoves[0] || null;
+        }
+
+        // ======== DRAW DETECTION ========
+        isThreefoldRepetition() {
+            if (this.positionHistory.length < 9) return false;
+            const currentFen = this.toFEN();
+            let count = 0;
+            for (let fen of this.positionHistory) {
+                if (fen === currentFen) count++;
+                if (count >= 3) return true;
+            }
+            return false;
+        }
+
+        isFiftyMoveRule() {
+            return this.halfMoveClock >= 100;
+        }
+
+        isInsufficientMaterial() {
+            let pieces = [];
+            for (let r = 0; r < 8; r++) {
+                for (let c = 0; c < 8; c++) {
+                    const p = this.getPiece(r, c);
+                    if (p.piece !== PIECES.EMPTY && p.piece !== PIECES.KING) {
+                        pieces.push(p);
+                    }
+                }
+            }
+
+            if (pieces.length === 0) return true;
+            if (pieces.length === 1 && pieces[0].piece === PIECES.BISHOP) return true;
+            if (pieces.length === 1 && pieces[0].piece === PIECES.KNIGHT) return true;
+
+            return false;
+        }
+
+        isDraw() {
+            if (this.isStalemate()) return true;
+            if (this.isThreefoldRepetition()) return true;
+            if (this.isFiftyMoveRule()) return true;
+            if (this.isInsufficientMaterial()) return true;
+            return false;
+        }
+    }
+
+    // ============================================================
+    // INTERFACE COM CHESS.COM
+    // ============================================================
+    let overlay = null;
+    let highlightContainer = null;
+    let lastFen = '';
+    let isAnalyzing = false;
+    let timeout = null;
+    let engine = null;
+
+    function buildFENFromDOM() {
+        const pieceMap = {
+            'wp': 'P', 'wr': 'R', 'wn': 'N', 'wb': 'B', 'wk': 'K', 'wq': 'Q',
+            'bp': 'p', 'br': 'r', 'bn': 'n', 'bb': 'b', 'bk': 'k', 'bq': 'q'
+        };
+
+        let pieces = document.querySelectorAll('.piece');
+        if (pieces.length === 0) {
+            pieces = document.querySelectorAll('[data-piece]');
+        }
+        if (pieces.length === 0) {
+            pieces = document.querySelectorAll('[class*="piece-"]');
+        }
+        if (pieces.length === 0) return null;
+
+        const board = [];
+        for (let i = 0; i < 8; i++) {
+            board[i] = [];
+            for (let j = 0; j < 8; j++) {
+                board[i][j] = '';
+            }
+        }
+
+        for (let piece of pieces) {
+            const classes = piece.className.split(' ');
+            let pieceCode = null;
+            let square = null;
+
+            for (let cls of classes) {
+                if (cls.length === 2 && (cls[0] === 'w' || cls[0] === 'b') &&
+                    (cls[1] === 'p' || cls[1] === 'r' || cls[1] === 'n' ||
+                        cls[1] === 'b' || cls[1] === 'k' || cls[1] === 'q')) {
+                    pieceCode = cls;
+                }
+                if (cls.indexOf('square-') === 0) {
+                    square = cls.replace('square-', '');
+                }
+            }
+
+            if (!pieceCode) {
+                const dataPiece = piece.getAttribute('data-piece');
+                if (dataPiece) {
+                    const color = dataPiece[0] === 'w' ? 'w' : 'b';
+                    const type = dataPiece[1];
+                    pieceCode = color + type;
+                }
+            }
+
+            if (!square) {
+                square = piece.getAttribute('data-square');
+                if (!square) {
+                    const parent = piece.closest('[data-square]');
+                    if (parent) square = parent.getAttribute('data-square');
+                }
+                if (!square) {
+                    const parent = piece.closest('[class*="square-"]');
+                    if (parent) {
+                        const classes2 = parent.className.split(' ');
+                        for (let cls of classes2) {
+                            if (cls.indexOf('square-') === 0) {
+                                square = cls.replace('square-', '');
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!pieceCode || !square) continue;
+
+            const col = parseInt(square[0]) - 1;
+            const row = 8 - parseInt(square[1]);
+
+            if (col >= 0 && col < 8 && row >= 0 && row < 8) {
+                board[row][col] = pieceMap[pieceCode] || '';
+            }
+        }
+
+        let fen = '';
+        for (let r = 0; r < 8; r++) {
+            let empty = 0;
+            for (let c = 0; c < 8; c++) {
+                const ch = board[r][c];
+                if (ch) {
+                    if (empty > 0) {
+                        fen += empty;
+                        empty = 0;
+                    }
+                    fen += ch;
+                } else {
+                    empty++;
+                }
+            }
+            if (empty > 0) fen += empty;
+            if (r < 7) fen += '/';
+        }
+
+        const moveList = document.querySelectorAll('.move');
+        const turn = (moveList.length % 2 === 0) ? 'w' : 'b';
+
+        fen += ' ' + turn;
+        fen += ' KQkq - 0 1';
+
+        return fen;
+    }
+
+    function createOverlay() {
+        if (overlay) return overlay;
+
+        overlay = document.createElement('div');
+        overlay.id = 'chess-engine-v8';
+        overlay.style.cssText =
+            'position:fixed;bottom:20px;right:20px;z-index:999999;background:#1a1a2e;color:#eee;padding:10px 14px;border-radius:8px;font-family:Arial,sans-serif;font-size:12px;border:1px solid #333;min-width:280px;max-width:400px;box-shadow:0 4px 24px rgba(0,0,0,0.8);pointer-events:none;user-select:none;';
+        overlay.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:3px;">
+                <span style="color:#7cb342;font-weight:bold;">♚ Engine v8</span>
+                <span id="v8-status" style="font-size:9px;color:#888;">⏳</span>
+            </div>
+            <div id="v8-move" style="color:#ffd54f;font-size:17px;font-weight:bold;text-align:center;padding:2px 0;">---</div>
+            <div id="v8-score" style="color:#aaa;font-size:11px;text-align:center;"></div>
+            <div id="v8-info" style="font-size:9px;color:#888;text-align:center;margin-top:2px;"></div>
+        `;
+        document.body.appendChild(overlay);
+
+        highlightContainer = document.createElement('div');
+        highlightContainer.id = 'chess-highlight-v8';
+        highlightContainer.style.cssText =
+            'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:999;';
+
+        return overlay;
+    }
+
+    function setOverlay(status, move, score, info) {
+        const s = document.getElementById('v8-status');
+        const m = document.getElementById('v8-move');
+        const sc = document.getElementById('v8-score');
+        const i = document.getElementById('v8-info');
+
+        if (s) s.textContent = status || '⏳';
+        if (m) {
+            if (move && move.length >= 4) {
+                m.textContent = move.substring(0, 2) + '→' + move.substring(2, 4);
+                m.style.color = '#ffd54f';
+            } else if (move) {
+                m.textContent = move;
+                m.style.color = '#ffd54f';
+            } else {
+                m.textContent = '---';
+                m.style.color = '#666';
+            }
+        }
+        if (sc) {
+            if (score && score !== 'N/A') {
+                const v = parseFloat(score);
+                if (!isNaN(v)) {
+                    sc.textContent = v > 0 ? '+' + v.toFixed(1) : v.toFixed(1);
+                    sc.style.color = v > 0.5 ? '#81c784' : v < -0.5 ? '#e57373' : '#aaa';
+                } else {
+                    sc.textContent = score;
+                }
+            } else {
+                sc.textContent = '';
+            }
+        }
+        if (i) i.textContent = info || '';
+    }
+
+    function clearHighlights() {
+        if (highlightContainer) {
+            highlightContainer.innerHTML = '';
+        }
+        document.querySelectorAll('.analyzer-hl-v8').forEach(el => el.remove());
+    }
+
+    function highlightMove(move) {
+        clearHighlights();
+
+        if (!move || move.length < 4) return;
+
+        const from = move.substring(0, 2);
+        const to = move.substring(2, 4);
+
+        const board = document.querySelector('chess-board') || document.querySelector('.board');
+        if (!board) return;
+
+        if (!document.querySelector('#chess-highlight-v8')) {
+            const container = document.createElement('div');
+            container.id = 'chess-highlight-v8';
+            container.style.cssText =
+                'position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:999;';
+            board.style.position = 'relative';
+            board.appendChild(container);
+            highlightContainer = container;
+        }
+
+        function getSquare(square) {
+            const col = square.charCodeAt(0) - 96;
+            const row = parseInt(square[1]);
+            const cls = 'square-' + col + row;
+            let el = document.querySelector('[class*="' + cls + '"]');
+            if (!el) el = document.querySelector('[data-square="' + square + '"]');
+            return el;
+        }
+
+        const fromEl = getSquare(from);
+        const toEl = getSquare(to);
+
+        if (fromEl) {
+            const rect = fromEl.getBoundingClientRect();
+            const boardRect = board.getBoundingClientRect();
+            const hl = document.createElement('div');
+            hl.className = 'analyzer-hl-v8';
+            hl.style.cssText =
+                'position:absolute;top:' + (rect.top - boardRect.top) + 'px;left:' + (rect.left - boardRect.left) +
+                'px;width:' + rect.width + 'px;height:' + rect.height +
+                'px;border-radius:50%;border:3px solid #4caf50;box-shadow:0 0 15px #4caf5066;pointer-events:none;transform:scale(0.8);background:#4caf5022;z-index:999;';
+            highlightContainer.appendChild(hl);
+        }
+
+        if (toEl) {
+            const rect = toEl.getBoundingClientRect();
+            const boardRect = board.getBoundingClientRect();
+            const hl = document.createElement('div');
+            hl.className = 'analyzer-hl-v8';
+            hl.style.cssText =
+                'position:absolute;top:' + (rect.top - boardRect.top) + 'px;left:' + (rect.left - boardRect.left) +
+                'px;width:' + rect.width + 'px;height:' + rect.height +
+                'px;border-radius:50%;border:3px solid #2196f3;box-shadow:0 0 15px #2196f366;pointer-events:none;transform:scale(0.8);background:#2196f322;z-index:999;';
+            highlightContainer.appendChild(hl);
+
+            const arrow = document.createElement('div');
+            arrow.className = 'analyzer-hl-v8';
+            arrow.style.cssText =
+                'position:absolute;top:' + (rect.top - boardRect.top + rect.height / 2 - 12) + 'px;left:' + (rect.left -
+                    boardRect.left + rect.width / 2 - 12) +
+                'px;font-size:22px;color:#ffd54f;pointer-events:none;z-index:1000;text-shadow:0 0 10px rgba(255,213,79,0.5);';
+            arrow.textContent = '➜';
+            highlightContainer.appendChild(arrow);
+        }
+    }
+
+    function analyze() {
+        if (isAnalyzing) return;
+
+        const fen = buildFENFromDOM();
+        if (!fen) {
+            setOverlay('⏳', '---', null, 'Aguardando');
+            clearHighlights();
+            return;
+        }
+
+        if (fen === lastFen) return;
+        lastFen = fen;
+
+        isAnalyzing = true;
+        setOverlay('🔍', '...', null, 'Analisando táticas...');
+
+        if (timeout) clearTimeout(timeout);
+        timeout = setTimeout(() => {
+            try {
+                if (!engine) {
+                    engine = new Board();
+                }
+
+                engine.loadFEN(fen);
+
+                if (engine.isCheckmate()) {
+                    setOverlay('❌', 'MATE', null, 'Xeque-Mate!');
+                    clearHighlights();
+                    isAnalyzing = false;
+                    return;
+                }
+
+                if (engine.isDraw()) {
+                    let reason = 'Empate';
+                    if (engine.isStalemate()) reason = 'Afogamento';
+                    else if (engine.isThreefoldRepetition()) reason = 'Repetição';
+                    else if (engine.isFiftyMoveRule()) reason = '50 lances';
+                    else if (engine.isInsufficientMaterial()) reason = 'Material insuficiente';
+                    setOverlay('⏹', '0.0', null, reason);
+                    clearHighlights();
+                    isAnalyzing = false;
+                    return;
+                }
+
+                const inCheck = engine.isInCheck();
+                const bestMove = engine.getBestMove(3);
+
+                if (bestMove) {
+                    const moveStr = bestMove.toString();
+                    const evalScore = engine.evaluate() / 100;
+
+                    const sym = (bestMove.piece.piece === PIECES.PAWN) ? 'P' :
+                        (bestMove.piece.piece === PIECES.KNIGHT) ? 'N' :
+                        (bestMove.piece.piece === PIECES.BISHOP) ? 'B' :
+                        (bestMove.piece.piece === PIECES.ROOK) ? 'R' :
+                        (bestMove.piece.piece === PIECES.QUEEN) ? 'Q' :
+                        (bestMove.piece.piece === PIECES.KING) ? 'K' : '?';
+                    const pieceName = NAMES[bestMove.piece.piece] || 'Peça';
+                    let info = pieceName;
+
+                    const captured = engine.getPiece(bestMove.toRow, bestMove.toCol);
+                    if (captured && captured.piece !== PIECES.EMPTY) {
+                        const capturedName = NAMES[captured.piece] || '';
+                        const seeScore = engine.see(bestMove);
+                        if (seeScore > 0) {
+                            info += ' ⚔️ ' + capturedName + ' ✅ Troca boa';
+                        } else if (seeScore < 0) {
+                            info += ' ⚔️ ' + capturedName + ' ⚠️ Troca ruim';
+                        } else {
+                            info += ' ⚔️ ' + capturedName;
+                        }
+                    }
+
+                    if (bestMove._isTactical) {
+                        info += ' ⚡ TÁTICA!';
+                    }
+
+                    if (inCheck) {
+                        info += ' ⚠️ RESOLVE XEQUE!';
+                    } else if (engine.isInCheck()) {
+                        info += ' ⚠️ XEQUE';
+                    }
+
+                    if (bestMove.promotion) {
+                        const promoName = NAMES[bestMove.promotion] || '';
+                        info += ' ⭐ PROMOÇÃO PARA ' + promoName;
+                    }
+
+                    if (bestMove.isCastling) {
+                        info += ' 🏰 ROQUE';
+                    }
+
+                    setOverlay('✅', moveStr, evalScore.toFixed(1), info);
+                    highlightMove(moveStr);
+                } else {
+                    if (inCheck) {
+                        setOverlay('❌', 'MATE', null, 'Xeque-Mate!');
+                    } else {
+                        setOverlay('❌', '---', null, 'Sem movimentos');
+                    }
+                    clearHighlights();
+                }
+            } catch (e) {
+                setOverlay('❌', '---', null, 'Erro: ' + e.message);
+                clearHighlights();
+                console.error(e);
+            }
+            isAnalyzing = false;
+            timeout = null;
+        }, 50);
+    }
+
+    function start() {
+        createOverlay();
+        setOverlay('⏳', '---', null, 'Pronto! (v8 - Tática + Sacrifícios)');
+
+        setTimeout(analyze, 1000);
+        setInterval(analyze, 3000);
+
+        const observer = new MutationObserver(() => {
+            const fen = buildFENFromDOM();
+            if (fen && fen !== lastFen) {
+                setTimeout(analyze, 300);
+            }
+        });
+
+        observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class']
+        });
+
+        document.addEventListener('keydown', (e) => {
+            if (e.altKey && e.key === 'a') {
+                e.preventDefault();
+                lastFen = '';
+                if (timeout) clearTimeout(timeout);
+                analyze();
+            }
+            if (e.altKey && e.key === 'c') {
+                e.preventDefault();
+                clearHighlights();
+            }
+        });
+
+        console.log('♚ Chess Engine v8 - Tática + Sacrifícios');
+        console.log('✅ SEE (Static Exchange Evaluation)');
+        console.log('✅ Quiescence Search com extensões');
+        console.log('✅ Detecção de garfos, cravadas e ataques descobertos');
+        console.log('✅ Captura de peças indefesas priorizada');
+        console.log('✅ Extensão automática para movimentos táticos');
+        console.log('✅ Sacrifícios permitidos se vantagem final');
+        console.log('📌 Alt+A=analisar | Alt+C=limpar');
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start);
+    } else {
+        start();
+    }
+
+})();
